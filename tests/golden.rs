@@ -211,3 +211,8 @@ fn parse_sample_matches_rustc() {
 fn borrow_lookup_sample_matches_rustc() {
     assert_matches_rustc("samples/borrow_lookup.rs", "borrow_lookup");
 }
+
+#[test]
+fn linked_list_sample_matches_rustc() {
+    assert_matches_rustc("samples/linked_list.rs", "linked_list");
+}

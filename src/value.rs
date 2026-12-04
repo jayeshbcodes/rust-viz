@@ -120,6 +120,9 @@ pub enum IterNode {
     MapIter { base: Place, borrow: Box<Value>, order: Vec<usize>, front: usize, kind: RefKind, part: MapPart },
     /// `map.into_iter()`: owns the table; yields `(K, V)` tuples.
     MapInto { items: Vec<Value>, front: usize, buffer: HeapId },
+    /// A user type with its own `impl Iterator`, owned by the chain: std's
+    /// adapters (`count`, `map`, `collect`…) call its `next`.
+    User(Box<Value>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -168,6 +171,7 @@ impl IterNode {
                 format!("map {what} over {} [{} left]", base.describe(), order.len() - front)
             }
             IterNode::MapInto { items, front, buffer } => format!("map IntoIter owning #{buffer} [{} left]", items.len() - front),
+            IterNode::User(v) => v.type_name(),
         }
     }
 
@@ -185,6 +189,7 @@ impl IterNode {
             IterNode::Chars { borrow, .. } | IterNode::Strs { borrow, .. } => borrow.as_deref().into_iter().collect(),
             IterNode::MapIter { borrow, .. } => vec![borrow],
             IterNode::MapInto { items, front, .. } => items[*front..].iter().collect(),
+            IterNode::User(v) => vec![v],
             IterNode::Map(i, f) | IterNode::Filter(i, f) | IterNode::FilterMap(i, f) | IterNode::TakeWhile(i, f, _) | IterNode::SkipWhile(i, f, _) => {
                 let mut v = i.held_values();
                 v.push(f);

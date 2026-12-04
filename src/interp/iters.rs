@@ -37,6 +37,25 @@ enum Use {
 /// `count`, and the mutation is what makes the closure `FnMut`).
 type Uses = Vec<(String, Use, bool)>;
 
+/// Whether `body` assigns to the binding `name` itself (`s = ..`), not
+/// through it (`*s = ..`, `s.x = ..`): only the latter works on a `&mut`
+/// binding that isn't `let mut`.
+fn assigns_binding(body: proc_macro2::TokenStream, name: &str) -> bool {
+    use proc_macro2::TokenTree;
+    let toks: Vec<TokenTree> = body.into_iter().collect();
+    toks.iter().enumerate().any(|(i, t)| match t {
+        TokenTree::Group(g) => assigns_binding(g.stream(), name),
+        TokenTree::Ident(id) if id == name => {
+            let before = i.checked_sub(1).map(|j| &toks[j]);
+            let through = matches!(before, Some(TokenTree::Punct(p)) if p.as_char() == '.' || p.as_char() == '*')
+                || matches!(before, Some(TokenTree::Ident(k)) if k == "let");
+            let eq = matches!(toks.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '=' && p.spacing() == proc_macro2::Spacing::Alone);
+            !through && eq
+        }
+        _ => false,
+    })
+}
+
 fn record(out: &mut Uses, name: String, u: Use) {
     match out.iter_mut().find(|(n, ..)| *n == name) {
         Some(e) => {
@@ -116,7 +135,12 @@ impl Interpreter {
             }
             let v = match mode {
                 Capture::ByRef => self.borrow_place(pr, false)?,
-                Capture::ByMut => self.borrow_place(pr, true)?,
+                Capture::ByMut => {
+                    self.unique_borrow = matches!(val, Value::Ref(_, RefKind::Mutable)) && !assigns_binding(c.body.to_token_stream(), &name);
+                    let r = self.borrow_place(pr, true);
+                    self.unique_borrow = false;
+                    r?
+                }
                 Capture::ByValue => self.read_place(&pr)?,
             };
             notes.push(match mode {
@@ -814,6 +838,16 @@ impl Interpreter {
                     *front += 1;
                 }
                 x
+            }
+            IterNode::User(v) => {
+                // Park the iterator in a temporary so its `next(&mut self)`
+                // can borrow it, then take it back (advanced) into the chain.
+                let it = self.temp_place(std::mem::replace(&mut **v, Value::Unit));
+                let out = self.user_next(it.clone(), line);
+                let b = self.stack.binding_mut(it.place.frame, it.place.slot).ok_or_else(|| MemoryError::Dangling("<temp>".into()))?;
+                **v = std::mem::replace(&mut b.value, Value::Unit);
+                b.state = OwnershipState::Moved;
+                out?
             }
         })
     }
@@ -1629,6 +1663,7 @@ pub(super) fn size_hint(n: &IterNode) -> (usize, Option<usize>) {
         IterNode::Strs { front, back, .. } => (0, Some(back - front)),
         IterNode::MapIter { order, front, .. } => (order.len() - front, Some(order.len() - front)),
         IterNode::MapInto { items, front, .. } => (items.len() - front, Some(items.len() - front)),
+        IterNode::User(_) => (0, None),
         IterNode::Map(i, _) | IterNode::Enumerate(i, _) | IterNode::Cloned(i) | IterNode::Copied(i) | IterNode::Rev(i) => size_hint(i),
         IterNode::Filter(i, _) | IterNode::FilterMap(i, _) => (0, size_hint(i).1),
         IterNode::TakeWhile(i, _, done) => (0, if *done { Some(0) } else { size_hint(i).1 }),

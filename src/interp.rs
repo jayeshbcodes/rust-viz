@@ -200,6 +200,8 @@ enum IterSrc {
     /// Any other iterator value (adaptor chains, ranges as values, …),
     /// pulled one item at a time.
     Lazy(Box<crate::value::IterNode>),
+    /// A user type with its own `impl Iterator`: `for` calls its `next`.
+    User(PlaceRef),
 }
 
 pub struct Interpreter {
@@ -262,6 +264,10 @@ pub struct Interpreter {
     self_tys: Vec<Option<String>>,
     /// The functions running now, innermost last.
     cur_fns: Vec<Rc<FnDef>>,
+    /// A closure capturing a `&mut` binding to write through it borrows it
+    /// uniquely: no `let mut` needed on the binding (`self.x = ..` inside a
+    /// closure in a `&mut self` method).
+    unique_borrow: bool,
     /// Hidden bindings holding temporaries, dropped at the end of the
     /// statement that created them (unless borrowed — lifetime extension).
     temps: Vec<(usize, usize)>,
@@ -327,6 +333,7 @@ impl Interpreter {
             next_inv: 1,
             self_tys: vec![None],
             cur_fns: Vec::new(),
+            unique_borrow: false,
             temps: Vec::new(),
             inline_closure_args: Vec::new(),
             fmt_bufs: Vec::new(),
@@ -1395,8 +1402,9 @@ impl Interpreter {
         if p.place.path.iter().any(|x| matches!(x, Proj::Index(_))) {
             return compile_err(format!("cannot move out of index `{what}` — borrow the element with `&` or `.clone()` it (E0507)"));
         }
-        // Moving out of a box (`*b`) consumes the whole box.
-        let path: Vec<Proj> = if p.place.path.contains(&Proj::Deref) { vec![] } else { p.place.path.clone() };
+        // Moving out of a box (`*b`) consumes the whole box; moving a field
+        // out of one (`b.next`) is a partial move, like out of a struct.
+        let path: Vec<Proj> = if p.place.path.last() == Some(&Proj::Deref) { vec![] } else { p.place.path.clone() };
         self.access(p.place.frame, p.place.slot, &path, Access::Move)?;
         if p.place.name != "<temp>" {
             self.pending.push(Event::Move { from: what });
@@ -1443,7 +1451,7 @@ impl Interpreter {
         match p.via {
             None => {
                 let b = self.stack.binding(place.frame, place.slot).ok_or_else(|| MemoryError::Dangling(place.name.clone()))?;
-                if mutable && !b.mutable && b.name != "<temp>" {
+                if mutable && !b.mutable && b.name != "<temp>" && !self.unique_borrow {
                     return compile_err(format!(
                         "cannot borrow `{}` as mutable, as it is not declared as mutable — use `let mut {}` (E0596)",
                         place.describe(),
@@ -3110,6 +3118,20 @@ impl Interpreter {
             };
             return self.call_fn(def, Some(self_val), args, line);
         }
+        // std's `Iterator` methods (`count`, `map`, `collect`…) on a user
+        // type with its own `impl Iterator`: it moves into a chain that
+        // calls its `next`.
+        if let Got::Val(Value::Struct { ty, .. } | Value::Enum { ty, .. }) = &got
+            && self.impls.get(ty).is_some_and(|t| t.iter().any(|t| t == "Iterator"))
+        {
+            let v = self.read_place(&recv)?;
+            let it = self.temp_place(Value::Iter(Box::new(crate::value::IterNode::User(Box::new(v)))));
+            let got = self.got(&it.place)?;
+            let turbofish = m.turbofish.as_ref().map(|t| t.to_token_stream().to_string());
+            if let Some(v) = self.iter_method(&method, &it, &got, &m.args, turbofish, line)? {
+                return Ok(v);
+            }
+        }
         if let Got::Val(Value::Struct { ty, .. }) = &got
             && self.structs.get(ty).is_some_and(|d| d.fields.contains(&method))
         {
@@ -3458,6 +3480,21 @@ impl Interpreter {
                     "is_ok" => variant == "Ok",
                     _ => variant == "Err",
                 }))
+            }
+            // `opt.as_ref()` / `as_mut()`: `&Option<T>` → `Option<&T>`, a
+            // reference into the payload; `as_deref()` also looks through a
+            // `Box` (`Option<Box<T>>` → `Option<&T>`).
+            (Got::Val(Value::Enum { ty, variant, fields, .. }), "as_ref" | "as_mut" | "as_deref" | "as_deref_mut") if ty == "Option" => {
+                if variant != "Some" {
+                    return Ok(option_none());
+                }
+                let boxed = matches!(fields.first(), Some((_, Value::Box(_))));
+                let mut inner = recv.clone();
+                inner.place.path.push(Proj::Field("0".into()));
+                if boxed && method.starts_with("as_deref") {
+                    inner.place.path.push(Proj::Deref);
+                }
+                Ok(option_some(self.borrow_place(inner, method.ends_with("mut"))?))
             }
             // `opt.take()`: `mem::take` as a method — the value moves out,
             // `None` is left behind.
@@ -4003,7 +4040,7 @@ impl Interpreter {
             IterSrc::Chars(v) => Some(v.len()),
             IterSrc::Owned { items, .. } => Some(items.len()),
             IterSrc::Refs { indices, .. } => Some(indices.len()),
-            IterSrc::Lazy(_) => None,
+            IterSrc::Lazy(_) | IterSrc::User(_) => None,
         };
         // The iterator itself holds the borrow for the whole loop — which is
         // why `v.push(..)` inside `for x in &v` is a borrow error.
@@ -4031,6 +4068,10 @@ impl Interpreter {
                 self.check_step_budget()?;
                 let item = match &mut src {
                     IterSrc::Lazy(node) => match self.iter_next(node, line)? {
+                        Some(x) => x,
+                        None => break,
+                    },
+                    IterSrc::User(it) => match self.user_next(it.clone(), line)? {
                         Some(x) => x,
                         None => break,
                     },
@@ -4118,6 +4159,12 @@ impl Interpreter {
                 let end = if matches!(r.limits, RangeLimits::Closed(_)) { end + 1 } else { end };
                 Ok((IterSrc::Ints((start..end).collect()), false))
             }
+            // `list.iter()` / `list.into_iter()` where `list`'s type defines
+            // that method itself: call it, and loop over what it returns.
+            Expr::MethodCall(m) if self.has_user_method(&m.receiver, &m.method.to_string())? => {
+                let v = self.eval_expr(expr)?;
+                self.user_iter_src(v)
+            }
             Expr::MethodCall(m) => match m.method.to_string().as_str() {
                 "rev" => {
                     let (src, e) = self.iter_source(&m.receiver)?;
@@ -4140,6 +4187,7 @@ impl Interpreter {
                                 IterSrc::Refs { base, indices, kind }
                             }
                             IterSrc::Lazy(node) => IterSrc::Lazy(Box::new(crate::value::IterNode::Rev(node))),
+                            IterSrc::User(_) => return Err(self.unsupported("`.rev()` on your own iterator type")),
                         },
                         e,
                     ))
@@ -4164,7 +4212,7 @@ impl Interpreter {
                 }
                 _ => {
                     let v = self.eval_expr(expr)?;
-                    self.iter_src_from_value(v)
+                    self.user_iter_src(v)
                 }
             },
             Expr::Reference(r) => {
@@ -4193,9 +4241,45 @@ impl Interpreter {
                         self.refs_source(base, kind)
                     }
                     Value::Iter(node) => Ok((IterSrc::Lazy(node), false)),
-                    v => compile_err(format!("`{}` is not an iterator (E0277)", v.type_name())),
+                    v => self.user_iter_src(v),
                 }
             }
+        }
+    }
+
+    /// Whether `recv` is a place (no side effects to evaluate) holding a
+    /// user struct/enum whose own impl defines `method`.
+    fn has_user_method(&mut self, recv: &Expr, method: &str) -> R<bool> {
+        let Some(p) = self.eval_place(recv)? else { return Ok(false) };
+        let p = self.auto_deref(p)?;
+        Ok(match self.got(&p.place)? {
+            Got::Val(Value::Struct { ty, .. } | Value::Enum { ty, .. }) => self.find_method(&ty, method).is_some(),
+            _ => false,
+        })
+    }
+
+    /// A value to loop over: a user type with its own `next`, `for` calls
+    /// that; anything else is a built-in iterator.
+    fn user_iter_src(&mut self, v: Value) -> R<(IterSrc, bool)> {
+        if let Value::Struct { ty, .. } | Value::Enum { ty, .. } = &v {
+            if self.find_method(ty, "next").is_none() {
+                return compile_err(format!("`{ty}` is not an iterator: it has no `impl Iterator for {ty}` (E0277)"));
+            }
+            return Ok((IterSrc::User(self.temp_place(v)), false));
+        }
+        self.iter_src_from_value(v)
+    }
+
+    /// `it.next()` on a user iterator, as a `for` loop does each turn.
+    fn user_next(&mut self, it: PlaceRef, line: usize) -> R<Option<Value>> {
+        let Got::Val(Value::Struct { ty, .. } | Value::Enum { ty, .. }) = self.got(&it.place)? else {
+            return Ok(None);
+        };
+        let Some((def, _)) = self.find_method(&ty, "next") else { return Ok(None) };
+        let this = self.borrow_place(it, true)?;
+        match self.call_fn(def, Some(this), vec![], line)? {
+            Value::Enum { variant, fields, .. } if variant == "Some" => Ok(fields.into_iter().next().map(|(_, x)| x)),
+            _ => Ok(None),
         }
     }
 
