@@ -971,3 +971,71 @@ fn main() {
 only by a terminal op), but every stage is a heap object reached through a
 virtual call. Rust's whole chain is one concrete type known at compile time
 (rule 26), so the optimizer flattens it into a single loop.
+
+### 33. Through `&mut` you can swap a value out, never just take it: `mem::replace`, then match the owned result
+
+A `&mut` is a loan of someone else's value, so it must hold a valid value
+the whole time: moving its parts out would leave a hole the owner later
+uses or drops (twice). Matching through a reference therefore only gives
+references (`v: &mut T`), and moving out of it is E0507. `mem::replace(r,
+placeholder)` swaps in a valid stand-in and hands you the old value,
+**owned**; match on that and the parts come out owned. `opt.take()` is the
+same with `None` as the stand-in, and `mem::take` with `Default`.
+
+```rust ok
+use std::mem;
+
+#[derive(Debug)]
+enum List {
+    Nil,
+    Node(String, Box<List>),
+}
+use List::{Nil, Node};
+
+fn pop(list: &mut List) -> Option<String> {
+    let old = mem::replace(list, Nil); // swap: we now own the old list
+    match old {
+        Node(v, rest) => {
+            *list = *rest; // put the tail back (`*rest` unboxes it)
+            Some(v)
+        }
+        Nil => None,
+    }
+}
+
+fn main() {
+    let mut l = Node(String::from("b"), Box::new(Node(String::from("a"), Box::new(Nil))));
+    println!("{:?} {:?} {:?}", pop(&mut l), pop(&mut l), pop(&mut l));
+    println!("{l:?}");
+}
+```
+
+```rust E0507
+#[derive(Debug)]
+enum List {
+    Nil,
+    Node(String, Box<List>),
+}
+use List::{Nil, Node};
+
+fn pop(list: &mut List) -> Option<String> {
+    match *list {
+        Node(v, rest) => { // tries to move v and rest out of a borrowed list
+            *list = *rest;
+            Some(v)
+        }
+        Nil => None,
+    }
+}
+
+fn main() {
+    let mut l = Node(String::from("a"), Box::new(Nil));
+    println!("{:?}", pop(&mut l));
+}
+```
+
+*Java* copies a reference (`newNode.next = head`) and leaves both pointing
+at the node; the GC cleans up. Rust has one owner, so moving something out
+of a borrowed place needs a replacement in the same step. `Box` is the one
+pointer you can move out of with `*`, and only when you own it: `*rest`
+above unboxes the tail.
