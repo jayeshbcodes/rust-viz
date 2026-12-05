@@ -216,3 +216,8 @@ fn borrow_lookup_sample_matches_rustc() {
 fn linked_list_sample_matches_rustc() {
     assert_matches_rustc("samples/linked_list.rs", "linked_list");
 }
+
+#[test]
+fn drop_order_sample_matches_rustc() {
+    assert_matches_rustc("samples/drop_order.rs", "drop_order");
+}

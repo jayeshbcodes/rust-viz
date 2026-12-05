@@ -1037,6 +1037,25 @@ impl Interpreter {
                     path.pop();
                 }
             }
+            Value::Struct { ty, .. } | Value::Enum { ty, .. } if self.fns.contains_key(&format!("{ty}::Drop::drop")) => {
+                // `impl Drop`: run the user's `drop(&mut self)` first, then
+                // drop whatever fields it left behind, like rustc.
+                let def = self.fns[&format!("{ty}::Drop::drop")].clone();
+                let it = self.temp_place(v.clone());
+                let this = self.borrow_place(it.clone(), true)?;
+                let line = self.cur_line;
+                self.call_fn(def, Some(this), Vec::new(), line)?;
+                let b = self.stack.binding_mut(it.place.frame, it.place.slot).ok_or_else(|| MemoryError::Dangling("<temp>".into()))?;
+                let after = std::mem::replace(&mut b.value, Value::Unit);
+                b.state = OwnershipState::Moved;
+                if let Value::Struct { fields, .. } | Value::Enum { fields, .. } = &after {
+                    for (n, x) in fields {
+                        path.push(Proj::Field(n.clone()));
+                        self.drop_value_except(x, moved, path)?;
+                        path.pop();
+                    }
+                }
+            }
             Value::Struct { fields, .. } | Value::Enum { fields, .. } => {
                 for (n, x) in fields {
                     path.push(Proj::Field(n.clone()));
