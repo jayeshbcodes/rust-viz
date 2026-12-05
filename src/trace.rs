@@ -47,11 +47,12 @@ pub fn render_step(i: usize, step: &Step, printed: usize) -> String {
         }
     }
     out.push_str(" heap\n");
+    let owners = owners(step);
     let mut any = false;
     for id in 0..step.heap.len() {
         match step.heap.view(id) {
             Some(HeapView::Live(o)) => {
-                let owner = owner_of(step, id).map(|n| format!("  ← owned by {n}")).unwrap_or_default();
+                let owner = owners.get(&id).map(|n| format!("  ← owned by {n}")).unwrap_or_default();
                 out.push_str(&format!("   #{id}: {}{owner}\n", describe_heap_object(o)));
             }
             Some(HeapView::Freed(d)) => out.push_str(&format!("   #{id}: freed (was {d})\n")),
@@ -70,8 +71,11 @@ pub fn render_step(i: usize, step: &Step, printed: usize) -> String {
     out
 }
 
-/// The live binding that (transitively) owns heap object `id`.
-fn owner_of(step: &Step, id: usize) -> Option<String> {
+/// Heap object id → the live binding that (transitively) owns it, the first
+/// one found. Built once per step: asking per object rescanned every
+/// binding's whole chain, cubic time on a long linked list.
+fn owners(step: &Step) -> std::collections::HashMap<usize, String> {
+    let mut map = std::collections::HashMap::new();
     for f in &step.stack.frames {
         for b in &f.bindings {
             if b.state == OwnershipState::Moved {
@@ -79,12 +83,13 @@ fn owner_of(step: &Step, id: usize) -> Option<String> {
             }
             let mut ids = Vec::new();
             owned_heap_ids(&step.heap, &b.value, &mut ids);
-            if ids.contains(&id) {
-                return Some(if b.name == "<temp>" { "(temporary)".into() } else { b.name.clone() });
+            let name = if b.name == "<temp>" { "(temporary)".to_string() } else { b.name.clone() };
+            for id in ids {
+                map.entry(id).or_insert_with(|| name.clone());
             }
         }
     }
-    None
+    map
 }
 
 pub fn state_label(b: &crate::memory::Binding) -> String {

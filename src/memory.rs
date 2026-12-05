@@ -249,12 +249,20 @@ pub struct Heap {
     // error) rather than silently reused, so a stale reference is
     // detectable instead of aliasing a new unrelated object.
     objects: Vec<Slot>,
+    /// Slots currently `Live`, kept as a count so checking it is cheap.
+    live: usize,
 }
 
 impl Heap {
     pub fn alloc(&mut self, object: HeapObject) -> HeapId {
         self.objects.push(Slot::Live(object));
+        self.live += 1;
         self.objects.len() - 1
+    }
+
+    /// Heap objects not yet freed.
+    pub fn live_objects(&self) -> usize {
+        self.live
     }
 
     pub fn get(&self, id: HeapId) -> Result<&HeapObject, MemoryError> {
@@ -276,6 +284,7 @@ impl Heap {
     pub fn free(&mut self, id: HeapId) -> bool {
         let Some(slot) = self.objects.get_mut(id) else { return false };
         let Slot::Live(obj) = slot else { return false };
+        self.live -= 1;
         if obj.is_allocated() {
             *slot = Slot::Freed(describe_heap_object(obj));
             true
@@ -595,19 +604,31 @@ pub fn display_value(stack: &Stack, heap: &Heap, v: &Value) -> String {
 /// (`debug_struct`, `debug_list`, …), so spacing, quoting and pretty-print
 /// indentation come out exactly like real derived `Debug`.
 pub fn debug_value(stack: &Stack, heap: &Heap, v: &Value, pretty: bool) -> String {
-    let view = DebugView { stack, heap, v };
+    let view = DebugView { stack, heap, v, depth: 0, limit: usize::MAX };
     if pretty { format!("{view:#?}") } else { format!("{view:?}") }
+}
+
+/// Nesting shown in rust-viz's own stack/heap display (not the program's
+/// `{:?}` output): deeper levels print as `…`, so a 1000-node linked list
+/// doesn't print 1000 levels on every step.
+const DISPLAY_DEPTH: usize = 8;
+
+/// `debug_value` for rust-viz's own display, nesting capped at `DISPLAY_DEPTH`.
+pub fn debug_value_short(stack: &Stack, heap: &Heap, v: &Value) -> String {
+    format!("{:?}", DebugView { stack, heap, v, depth: 0, limit: DISPLAY_DEPTH })
 }
 
 struct DebugView<'a> {
     stack: &'a Stack,
     heap: &'a Heap,
     v: &'a Value,
+    depth: usize,
+    limit: usize,
 }
 
 impl<'a> DebugView<'a> {
     fn with(&self, v: &'a Value) -> DebugView<'a> {
-        DebugView { stack: self.stack, heap: self.heap, v }
+        DebugView { stack: self.stack, heap: self.heap, v, depth: self.depth + 1, limit: self.limit }
     }
 
     fn fields(&self, f: &mut fmt::Formatter, name: &str, fields: &'a [(String, Value)]) -> fmt::Result {
@@ -630,6 +651,9 @@ impl<'a> DebugView<'a> {
 
 impl fmt::Debug for DebugView<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.depth > self.limit {
+            return f.write_str("…");
+        }
         match self.v {
             Value::Int(i) => fmt::Debug::fmt(i, f),
             Value::Float(x) => fmt::Debug::fmt(x, f),
@@ -715,7 +739,7 @@ pub fn describe_value(stack: &Stack, heap: &Heap, v: &Value) -> String {
         },
         Value::Vec(id) => match heap.get(*id) {
             Ok(HeapObject::Vec { items, cap }) => {
-                let shown = debug_value(stack, heap, v, false);
+                let shown = debug_value_short(stack, heap, v);
                 if *cap == 0 {
                     format!("Vec {shown}  [ptr: none, len 0, cap 0 — no heap buffer yet]")
                 } else {
@@ -724,12 +748,12 @@ pub fn describe_value(stack: &Stack, heap: &Heap, v: &Value) -> String {
             }
             _ => "Vec <freed>".into(),
         },
-        Value::Box(id) => format!("Box → #{id} ({})", debug_value(stack, heap, v, false)),
+        Value::Box(id) => format!("Box → #{id} ({})", debug_value_short(stack, heap, v)),
         Value::Map(id) => match heap.get(*id) {
-            Ok(HeapObject::Map { entries, buckets: 0 }) => format!("HashMap {}  [len {}, no heap table yet — capacity 0]", debug_value(stack, heap, v, false), entries.len()),
+            Ok(HeapObject::Map { entries, buckets: 0 }) => format!("HashMap {}  [len {}, no heap table yet — capacity 0]", debug_value_short(stack, heap, v), entries.len()),
             Ok(HeapObject::Map { entries, buckets }) => format!(
                 "HashMap {}  [ptr → #{id}, len {}, {buckets} buckets, capacity {}] (iteration order is unspecified)",
-                debug_value(stack, heap, v, false),
+                debug_value_short(stack, heap, v),
                 entries.len(),
                 map_capacity(*buckets)
             ),
@@ -748,20 +772,20 @@ pub fn describe_value(stack: &Stack, heap: &Heap, v: &Value) -> String {
                 .iter()
                 .zip(modes)
                 .map(|((n, v), m)| match m {
-                    Capture::ByRef => format!("{n} by & ({})", debug_value(stack, heap, v, false)),
-                    Capture::ByMut => format!("{n} by &mut ({})", debug_value(stack, heap, v, false)),
-                    Capture::ByValue => format!("{n} by value = {}", debug_value(stack, heap, v, false)),
+                    Capture::ByRef => format!("{n} by & ({})", debug_value_short(stack, heap, v)),
+                    Capture::ByMut => format!("{n} by &mut ({})", debug_value_short(stack, heap, v)),
+                    Capture::ByValue => format!("{n} by value = {}", debug_value_short(stack, heap, v)),
                 })
                 .collect();
             format!("{kind:?} closure capturing {}", caps.join(", "))
         }
         Value::Ref(place, kind) => {
             let amp = if *kind == RefKind::Mutable { "&mut " } else { "&" };
-            format!("{amp}{} → {}", place.describe(), debug_value(stack, heap, v, false))
+            format!("{amp}{} → {}", place.describe(), debug_value_short(stack, heap, v))
         }
-        Value::Array(items) => format!("{}  (all {} elements stored right here on the stack)", debug_value(stack, heap, v, false), items.len()),
-        Value::Struct { .. } | Value::Enum { .. } | Value::Tuple(_) => format!("{}  (fields stored right here on the stack)", debug_value(stack, heap, v, false)),
-        _ => debug_value(stack, heap, v, false),
+        Value::Array(items) => format!("{}  (all {} elements stored right here on the stack)", debug_value_short(stack, heap, v), items.len()),
+        Value::Struct { .. } | Value::Enum { .. } | Value::Tuple(_) => format!("{}  (fields stored right here on the stack)", debug_value_short(stack, heap, v)),
+        _ => debug_value_short(stack, heap, v),
     }
 }
 

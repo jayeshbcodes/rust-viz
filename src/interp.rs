@@ -18,6 +18,9 @@ use crate::value::{ClosureKind, HeapId, Place, Proj, RefKind, Value};
 /// Guards against runaway programs — every step snapshots the whole
 /// stack/heap, so an infinite loop would otherwise eat all memory.
 const MAX_STEPS: usize = 20_000;
+/// Every step snapshots the whole heap, so a huge live heap (a
+/// million-node list) makes the trace gigabytes long. Stop well before.
+const MAX_LIVE_HEAP: usize = 500;
 const MAX_CALL_DEPTH: usize = 200;
 
 #[derive(Debug, PartialEq)]
@@ -550,6 +553,11 @@ impl Interpreter {
     fn check_step_budget(&self) -> R<()> {
         if self.steps.len() > MAX_STEPS {
             return panic_err(format!("rust-viz stopped after {MAX_STEPS} steps — is there an infinite loop?"));
+        }
+        if self.heap.live_objects() > MAX_LIVE_HEAP {
+            return panic_err(format!(
+                "rust-viz stopped: more than {MAX_LIVE_HEAP} heap objects alive at once — it's built for small examples, so shrink the loop (e.g. `0..5`) to watch it"
+            ));
         }
         Ok(())
     }
