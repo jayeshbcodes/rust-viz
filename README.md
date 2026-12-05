@@ -26,6 +26,51 @@ reveals: that `Vec::new()` hasn't allocated yet, that `s1 + &s2` reuses
    • `takes_ownership` returns → its stack frame is popped
 ```
 
+## Where it fits
+
+| Tool | Tells you |
+|---|---|
+| `rustc` errors | *what* rule you broke (E0382 use after move, E0502 borrow conflict) |
+| tests | *whether* the code does what you meant (compiling isn't correctness) |
+| rust-viz | *why*: the moves, borrows, allocations and frees, step by step, in your own code |
+
+A debugger shows what the machine stores (addresses, raw values). Owners,
+moves and borrows only exist at compile time, so no debugger can show them.
+rust-viz models them explicitly.
+
+## Step through your unit tests
+
+You don't need a `fn main`. Point rust-viz at a `#[test]` function and it
+becomes the entry point, so you watch the code you're actually building
+(a library, a data structure) do its job under the assertion that checks it.
+Verdicts match `cargo test`: a failing `assert!` is shown on its line, and
+`#[should_panic]` passes only if it panics.
+
+```sh
+rust-viz --test pops_newest_first src/lib.rs   # or C-c C-v t in Emacs, cursor in the test
+```
+
+A linked stack's test, two `push`es and a `pop`:
+
+```
+── step 10 · line 11: self.head = Some(Box::new(Node { val, next }));
+   • `next` moved — ownership left `next`, which can't be used anymore
+   • heap: allocated #1 — Box holding Node { val: 2, next: Some(Node { val: 1, next: None }) }
+   fn tests::pops_newest_first
+     s = Stack { head: Some(Node { val: 2, next: Some(Node { val: 1, next: None }) }) }
+ heap
+   #0: Box allocation  ← owned by s
+   #1: Box allocation  ← owned by s
+── step 17 · line 17: }
+   • heap: freed #1
+   • `node` goes out of scope → dropped
+── step 20 · line 25: fn pops_newest_first() {
+   • test tests::pops_newest_first ... ok
+```
+
+Two boxes chained on the heap, owned through the one `Stack` on the test's
+stack frame; `pop` frees exactly the popped node at its closing `}`.
+
 ## Usage
 
 ```sh
