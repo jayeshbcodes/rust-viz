@@ -1039,3 +1039,48 @@ at the node; the GC cleans up. Rust has one owner, so moving something out
 of a borrowed place needs a replacement in the same step. `Box` is the one
 pointer you can move out of with `*`, and only when you own it: `*rest`
 above unboxes the tail.
+
+### 34. `match` moves only what a pattern binds by value
+
+Matching doesn't move anything by itself. A pattern that binds a non-`Copy`
+part by name (`Some(s)` on an owned `Option<String>`) moves that part out
+of the matched value; `_` binds nothing and moves nothing; and matching on
+a reference (`match &opt`, or a `&mut self` field) binds references, so
+nothing moves either. Your choice: `match x` to take the parts, `match &x`
+to look at them.
+
+```rust ok
+fn main() {
+    let a = Some(String::from("a"));
+    match a {
+        Some(_) => println!("something"), // `_` binds nothing: no move
+        None => {}
+    }
+    println!("{a:?}");
+
+    let b = Some(String::from("b"));
+    match &b {
+        Some(s) => println!("{s}"), // s: &String, a borrow
+        None => {}
+    }
+    println!("{b:?}");
+}
+```
+
+```rust E0382
+fn main() {
+    let c = Some(String::from("c"));
+    match c {
+        Some(s) => println!("{s}"), // s: String, moved out of c
+        None => {}
+    }
+    println!("{c:?}");
+}
+```
+
+rustc calls `c` "partially moved": the `String` inside left, the `Option`
+shell stayed. *Java*'s `switch`/`instanceof` patterns only copy references,
+so a match never changes the original. This is why `pop` matches the
+*owned* value from `take()` (it wants the parts) while `peek` matches
+`as_ref()` (it only looks); see rule 33.
+
