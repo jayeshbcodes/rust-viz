@@ -33,6 +33,7 @@ cargo run -- samples/borrowing.rs          # step through a program (n / p, o st
 cargo run -- --trace samples/borrowing.rs  # the same trace as plain text
 cargo run                                  # live REPL: type Rust, watch memory update
 cargo run -- --json samples/borrowing.rs   # machine-readable trace (for editors)
+cargo run -- --test pops src/lib.rs         # run one #[test] fn instead of main (works with --trace/--json)
 ```
 
 The stepper shows the source with the current line highlighted, the stack
@@ -108,7 +109,8 @@ Setup: install the binary (`cargo install --path .`), then
 | Key | Command | What it does |
 |---|---|---|
 | `C-c C-v r` | `rust-viz-run` | Annotate every executed line with its latest effect (loop lines show `×N`), and open a window below with the stack and heap right after the line at point ran — it follows the cursor. Drag its border to resize; set `rust-viz-detail-window-position` to `right` to split sideways instead. With `rust-viz-mode` on, saving re-annotates too (quietly — it refreshes the window only if it's already open). |
-| `C-c C-v s` | `rust-viz-step` | Step through execution: `n`/`SPC` next, `p`/`DEL` back, `g`/`G` first/last, `q` quit. The current line is highlighted, annotations replay up to that step, and the window below shows the full stack, heap, events and output so far. |
+| `C-c C-v s` | `rust-viz-step` | Step through execution: `n`/`SPC` next, `p`/`DEL` back, `o`/`O` step over calls, `u` step out, `g`/`G` first/last, `q` quit. The current line is highlighted, annotations replay up to that step, and the window below shows the full stack, heap, events and output so far. |
+| `C-c C-v t` | `rust-viz-step-test` | Step through the `#[test]` fn the cursor is in, instead of `main` (no `main` needed, so it works in a library's `lib.rs`). A failing `assert!` is shown as the error; `#[should_panic]` tests pass only if they panic. |
 | `C-c C-v c` | `rust-viz-clear` | Remove annotations. They also disappear on their own as soon as you edit the buffer, since they'd be stale (set `rust-viz-clear-on-edit` to `nil` to keep them). |
 
 The buffer's text is piped in, so unsaved edits and bare snippets (no

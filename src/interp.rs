@@ -452,6 +452,48 @@ impl Interpreter {
         (interp, r)
     }
 
+    /// Runs one `#[test]` function as the entry point, like `cargo test
+    /// NAME` (a full path like `tests::pops` or just `pops`): a panic fails
+    /// it, unless it's `#[should_panic]`.
+    pub fn run_test(source: &str, name: &str) -> (Interpreter, Result<(), InterpError>) {
+        let mut interp = Interpreter::empty();
+        interp.lookahead = true;
+        interp.source_lines = source.lines().map(String::from).collect();
+        let r = interp.run_test_fn(source, name);
+        if let Err(e) = &r {
+            interp.record_error(e);
+        }
+        (interp, r)
+    }
+
+    fn run_test_fn(&mut self, source: &str, name: &str) -> Result<(), InterpError> {
+        let file = syn::parse_file(source).map_err(|e| {
+            let line = e.span().start().line;
+            InterpError::Parse(format!("{e} (line {line})"))
+        })?;
+        for item in &file.items {
+            self.register_item(item).map_err(flow_to_err)?;
+        }
+        let Some((path, should_panic)) = find_test(&file.items, &[], name) else {
+            return Err(InterpError::CompileError(format!("no `#[test] fn` named `{name}` in this file")));
+        };
+        let def = self.fns.get(&path).cloned().ok_or_else(|| InterpError::CompileError(format!("can't find `{path}`")))?;
+        let line = self.line_of(&def.sig);
+        let r = self.call_fn(def, None, Vec::new(), line).map(|_| ()).map_err(flow_to_err);
+        let end = self.cur_line;
+        let verdict = match (r, should_panic) {
+            (Ok(()), false) => Ok(format!("test {path} ... ok")),
+            (Err(InterpError::Panic(m)), true) => Ok(format!("test {path} - should panic ... ok (panicked: {m})")),
+            (Ok(()), true) => Err(InterpError::Panic(format!("test {path} did not panic, but it's #[should_panic]"))),
+            (Err(e), _) => Err(e),
+        };
+        if let Ok(note) = &verdict {
+            self.pending.push(Event::Note(note.clone()));
+            self.record_step(end);
+        }
+        verdict.map(|_| ())
+    }
+
     fn run_file(&mut self, source: &str) -> Result<(), InterpError> {
         let file = syn::parse_file(source).map_err(|e| {
             let line = e.span().start().line;
@@ -4612,6 +4654,30 @@ impl Interpreter {
         }
         Ok(out)
     }
+}
+
+/// The `#[test]` fn matching `name` (its full path, or a suffix of it), as
+/// (full path, whether it's `#[should_panic]`).
+fn find_test(items: &[Item], prefix: &[String], name: &str) -> Option<(String, bool)> {
+    for item in items {
+        match item {
+            Item::Fn(f) if f.attrs.iter().any(|a| a.path().is_ident("test")) => {
+                let full = [prefix, &[f.sig.ident.to_string()]].concat().join("::");
+                if full == name || full.ends_with(&format!("::{name}")) {
+                    return Some((full, f.attrs.iter().any(|a| a.path().is_ident("should_panic"))));
+                }
+            }
+            Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content
+                    && let Some(t) = find_test(inner, &[prefix, &[m.ident.to_string()]].concat(), name)
+                {
+                    return Some(t);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Whether `source` is a whole program (a real `fn main` definition, not

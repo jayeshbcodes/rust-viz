@@ -26,8 +26,10 @@
 ;;                     out of the current function, g/G first/last, q quit.  The current line is
 ;;                     highlighted, annotations replay up to that step, and
 ;;                     a side window shows the full stack, heap and events.
+;;   `rust-viz-step-test'  step through the #[test] fn at point instead of
+;;                     `main' (a failing assert shows as the error).
 ;;   `rust-viz-clear'  remove annotations.
-;;   `rust-viz-mode'   minor mode: C-c C-v r/s/c for the above, and
+;;   `rust-viz-mode'   minor mode: C-c C-v r/s/t/c for the above, and
 ;;                     re-annotate on save.
 ;;
 ;; Needs the `rust-viz' binary (`cargo install --path .' in the repo).
@@ -113,14 +115,18 @@ it first opens."
   (json-parse-string json-text :object-type 'alist :array-type 'array
                      :null-object nil :false-object nil))
 
+(defvar rust-viz--test nil
+  "When non-nil, the `#[test]' fn to run instead of `main' (let-bound).")
+
 (defun rust-viz--run-process ()
   "Pipe the buffer through `rust-viz --json -' and return the parsed trace."
   (let ((exe (rust-viz--executable))
-        (src (buffer-substring-no-properties (point-min) (point-max))))
+        (src (buffer-substring-no-properties (point-min) (point-max)))
+        (args (append (and rust-viz--test (list "--test" rust-viz--test)) '("--json" "-"))))
     (with-temp-buffer
       (let* ((coding-system-for-write 'utf-8)
              (coding-system-for-read 'utf-8)
-             (status (call-process-region src nil exe nil t nil "--json" "-")))
+             (status (apply #'call-process-region src nil exe nil t nil args)))
         (unless (eq status 0)
           (error "rust-viz failed (exit %s): %s" status (string-trim (buffer-string))))
         (rust-viz--parse (buffer-string))))))
@@ -316,6 +322,30 @@ visible, so closing it isn't undone by moving the cursor)."
     (rust-viz-stepping-mode 1))
   (rust-viz--goto 0))
 
+(defun rust-viz--test-at-point ()
+  "Name of the `#[test]' fn the cursor is in, or nil."
+  (save-excursion
+    (end-of-line)
+    (when (re-search-backward "^[ \t]*\\(?:pub \\)?fn \\([A-Za-z0-9_]+\\)" nil t)
+      (let ((name (match-string-no-properties 1)))
+        ;; Look through the attribute lines just above the `fn'.
+        (forward-line -1)
+        (catch 'found
+          (while (looking-at "^[ \t]*#\\[")
+            (when (looking-at "^[ \t]*#\\[test\\]")
+              (throw 'found name))
+            (if (bobp) (throw 'found nil) (forward-line -1)))
+          nil)))))
+
+;;;###autoload
+(defun rust-viz-step-test ()
+  "Step through the `#[test]' function the cursor is in, as `cargo test'
+would run it: a panic fails it, unless it's `#[should_panic]'."
+  (interactive)
+  (let ((rust-viz--test (or (rust-viz--test-at-point)
+                            (user-error "rust-viz: put the cursor inside a #[test] fn"))))
+    (rust-viz-step)))
+
 (defun rust-viz--goto (i)
   (let* ((n (length (rust-viz--steps)))
          (i (max 0 (min i (1- n))))
@@ -448,6 +478,7 @@ over the inside of calls."
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "C-c C-v r") #'rust-viz-run)
     (define-key map (kbd "C-c C-v s") #'rust-viz-step)
+    (define-key map (kbd "C-c C-v t") #'rust-viz-step-test)
     (define-key map (kbd "C-c C-v c") #'rust-viz-clear)
     map)
   "Keymap for `rust-viz-mode'.")

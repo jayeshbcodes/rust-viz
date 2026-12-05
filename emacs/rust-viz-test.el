@@ -208,3 +208,22 @@
           (should (= (line-number-at-pos) 7))
           (should (= (rust-viz--depth rust-viz--index) 1)))
       (rust-viz-quit))))
+
+(ert-deftest rust-viz-step-test-at-point ()
+  (with-temp-buffer
+    (insert "fn double(x: i32) -> i32 {\n    x * 2\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn doubles() {\n        let y = double(4);\n        assert_eq!(y, 8);\n    }\n\n    #[test]\n    #[should_panic]\n    fn wrong() {\n        assert_eq!(double(1), 3);\n    }\n}\n")
+    (goto-char (point-min))
+    (search-forward "let y")
+    (should (equal (rust-viz--test-at-point) "doubles"))
+    (rust-viz-step-test)
+    (unwind-protect
+        (progn
+          (rust-viz-last)
+          (should (string-match-p "test tests::doubles \\.\\.\\. ok"
+                                  (with-current-buffer "*rust-viz*" (buffer-string)))))
+      (rust-viz-quit))
+    (search-forward "assert_eq!(double(1)")
+    (should (equal (rust-viz--test-at-point) "wrong"))
+    (goto-char (point-min))
+    (should-not (rust-viz--test-at-point))))
+
