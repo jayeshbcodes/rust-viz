@@ -124,3 +124,19 @@ fn main() {
     let trace = rust_viz::trace::render(&interp.steps);
     assert!(trace.contains("leaked: #0 (strong 1), #1 (strong 1)"), "{trace}");
 }
+
+#[test]
+fn debug_printing_an_rc_cycle_is_a_stack_overflow_not_a_crash() {
+    let src = "use std::cell::RefCell;
+use std::rc::Rc;
+#[derive(Debug)]
+struct N { other: Option<Rc<RefCell<N>>> }
+fn main() {
+    let a = Rc::new(RefCell::new(N { other: None }));
+    let b = Rc::new(RefCell::new(N { other: Some(Rc::clone(&a)) }));
+    a.borrow_mut().other = Some(Rc::clone(&b));
+    println!(\"{a:?}\");
+}";
+    let (_, r) = Interpreter::run_program(src);
+    assert!(matches!(&r, Err(InterpError::Panic(m)) if m.contains("stack overflow")), "{r:?}");
+}

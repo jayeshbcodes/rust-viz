@@ -630,8 +630,20 @@ pub fn display_value(stack: &Stack, heap: &Heap, v: &Value) -> String {
 /// (`debug_struct`, `debug_list`, …), so spacing, quoting and pretty-print
 /// indentation come out exactly like real derived `Debug`.
 pub fn debug_value(stack: &Stack, heap: &Heap, v: &Value, pretty: bool) -> String {
-    let view = DebugView { stack, heap, v, depth: 0, limit: usize::MAX };
-    if pretty { format!("{view:#?}") } else { format!("{view:?}") }
+    debug_value_checked(stack, heap, v, pretty).unwrap_or_else(|| "…".into())
+}
+
+/// Deeper than any value rust-viz can hold without a cycle (it stops at
+/// 500 live heap objects); only an `Rc` cycle gets here.
+const MAX_DEBUG_DEPTH: usize = 1000;
+
+/// `debug_value`, or `None` if formatting never ends: `{:?}` on a value
+/// containing an `Rc` cycle, which overflows the stack in real Rust too.
+pub fn debug_value_checked(stack: &Stack, heap: &Heap, v: &Value, pretty: bool) -> Option<String> {
+    let overflow = std::cell::Cell::new(false);
+    let view = DebugView { stack, heap, v, depth: 0, limit: MAX_DEBUG_DEPTH, overflow: &overflow };
+    let s = if pretty { format!("{view:#?}") } else { format!("{view:?}") };
+    (!overflow.get()).then_some(s)
 }
 
 /// Nesting shown in rust-viz's own stack/heap display (not the program's
@@ -641,7 +653,7 @@ const DISPLAY_DEPTH: usize = 8;
 
 /// `debug_value` for rust-viz's own display, nesting capped at `DISPLAY_DEPTH`.
 pub fn debug_value_short(stack: &Stack, heap: &Heap, v: &Value) -> String {
-    format!("{:?}", DebugView { stack, heap, v, depth: 0, limit: DISPLAY_DEPTH })
+    format!("{:?}", DebugView { stack, heap, v, depth: 0, limit: DISPLAY_DEPTH, overflow: &std::cell::Cell::new(false) })
 }
 
 struct DebugView<'a> {
@@ -650,11 +662,13 @@ struct DebugView<'a> {
     v: &'a Value,
     depth: usize,
     limit: usize,
+    /// Set when `MAX_DEBUG_DEPTH` was hit (a cycle), not a display cap.
+    overflow: &'a std::cell::Cell<bool>,
 }
 
 impl<'a> DebugView<'a> {
     fn with(&self, v: &'a Value) -> DebugView<'a> {
-        DebugView { stack: self.stack, heap: self.heap, v, depth: self.depth + 1, limit: self.limit }
+        DebugView { stack: self.stack, heap: self.heap, v, depth: self.depth + 1, limit: self.limit, overflow: self.overflow }
     }
 
     fn fields(&self, f: &mut fmt::Formatter, name: &str, fields: &'a [(String, Value)]) -> fmt::Result {
@@ -678,6 +692,9 @@ impl<'a> DebugView<'a> {
 impl fmt::Debug for DebugView<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         if self.depth > self.limit {
+            if self.limit == MAX_DEBUG_DEPTH {
+                self.overflow.set(true);
+            }
             return f.write_str("…");
         }
         match self.v {

@@ -2793,7 +2793,9 @@ impl Interpreter {
         }
         if spec.is_debug() {
             self.check_debug(v)?;
-            let s = debug_value(&self.stack, &self.heap, v, spec.alt);
+            let Some(s) = crate::memory::debug_value_checked(&self.stack, &self.heap, v, spec.alt) else {
+                return panic_err("stack overflow — `{:?}` on a value that contains an Rc cycle follows it forever (real Rust crashes the same way)");
+            };
             return Ok(pad(s, spec, false));
         }
         // `{}` on a `Box`/`Rc`/`Ref`/`RefMut` formats the value inside.
