@@ -2665,13 +2665,20 @@ impl Interpreter {
                     let c = self.eval_expr(args.first().ok_or_else(|| self.unsupported("assert! with no condition"))?)?;
                     matches!(self.take_val(c)?, Value::Bool(true))
                 } else {
-                    let (l, _) = self.eval_peek(&args[0])?;
-                    let (r, _) = self.eval_peek(&args[1])?;
+                    let (l, l_temp) = self.eval_peek(&args[0])?;
+                    let (r, r_temp) = self.eval_peek(&args[1])?;
                     let eq = self.compare(&self.deref_val(l.clone())?, &self.deref_val(r.clone())?)? == Some(std::cmp::Ordering::Equal);
                     if eq != (name == "assert_eq") {
                         let (ld, rd) = (debug_value(&self.stack, &self.heap, &l, false), debug_value(&self.stack, &self.heap, &r, false));
                         let op = if name == "assert_eq" { "==" } else { "!=" };
                         return panic_err(format!("assertion `left {op} right` failed\n  left: {ld}\n right: {rd}"));
+                    }
+                    // Temporaries made for the comparison (`dll.to_vec()`,
+                    // `vec![..]`) are dropped at the end of the statement.
+                    for (v, temp) in [(l, l_temp), (r, r_temp)] {
+                        if temp {
+                            self.drop_value(&v)?;
+                        }
                     }
                     true
                 };
