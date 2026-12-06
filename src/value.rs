@@ -67,6 +67,19 @@ pub enum Value {
     /// {closure}>` is a struct on the stack), lazy until something
     /// drives it.
     Iter(Box<IterNode>),
+    /// `Rc<T>`: a pointer to a shared, reference-counted allocation
+    /// (`HeapObject::Rc`). Cloning it bumps the strong count, not the value.
+    Rc(HeapId),
+    /// `Weak<T>`: a non-owning pointer to an `Rc` allocation; `None` for
+    /// `Weak::new()`, which points at nothing.
+    Weak(Option<HeapId>),
+    /// `RefCell<T>`, stored inline: the value plus its runtime borrow
+    /// state (0 = free, n > 0 = n shared borrows, -1 = mutably borrowed).
+    RefCell { value: Box<Value>, state: i64 },
+    /// A `Ref`/`RefMut` from `borrow()`/`borrow_mut()`: points at the
+    /// `RefCell` (`cell`) and holds the borrow of its owner (`borrow`).
+    /// Dropping it hands the runtime borrow back.
+    Guard { cell: Place, mutable: bool, borrow: Box<Value> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -243,6 +256,7 @@ impl Value {
             Value::Array(items) | Value::Tuple(items) => items.iter().all(Value::is_copy),
             Value::Struct { copy, .. } | Value::Enum { copy, .. } => *copy,
             Value::Vec(_) | Value::Str(_) | Value::Box(_) | Value::Map(_) | Value::Hasher(_) => false,
+            Value::Rc(_) | Value::Weak(_) | Value::RefCell { .. } | Value::Guard { .. } => false,
         }
     }
 
@@ -269,6 +283,11 @@ impl Value {
             Value::Closure { .. } => "closure".into(),
             Value::FnItem(n) => format!("fn {n}"),
             Value::Iter(n) => n.describe(),
+            Value::Rc(_) => "Rc".into(),
+            Value::Weak(_) => "Weak".into(),
+            Value::RefCell { .. } => "RefCell".into(),
+            Value::Guard { mutable: false, .. } => "Ref".into(),
+            Value::Guard { mutable: true, .. } => "RefMut".into(),
         }
     }
 }
@@ -306,6 +325,8 @@ pub enum Proj {
     /// Into a `HashMap`'s table: entry `i`'s key / value.
     MapKey(usize),
     MapVal(usize),
+    /// Into a `RefCell`'s value (through a `borrow()`/`borrow_mut()` guard).
+    Cell,
 }
 
 impl Place {
@@ -323,6 +344,8 @@ impl Place {
                 Proj::Utf8 => out = format!("{out} as str"),
                 Proj::MapKey(i) => out = format!("{out}[entry {i}].key"),
                 Proj::MapVal(i) => out = format!("{out}[entry {i}].value"),
+                // Implicit too: `node.borrow().key` reads as `node.key`.
+                Proj::Cell => {}
             }
         }
         out

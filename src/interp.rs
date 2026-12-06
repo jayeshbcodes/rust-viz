@@ -9,7 +9,7 @@ use syn::{BinOp, Block, Expr, ExprLit, FnArg, Item, Lit, Local, Member, Pat, Ran
 
 use crate::event::{Event, Step};
 use crate::format::{pad, parse_format, Piece, Spec};
-use crate::memory::{
+use crate::memory::{debug_value_short, 
     debug_value, display_value, owned_heap_ids, resolve, resolve_mut, Heap, HeapObject, MemoryError, OwnershipState,
     Resolved, Stack,
 };
@@ -493,6 +493,7 @@ impl Interpreter {
         if let Ok(note) = &verdict {
             self.pending.push(Event::Note(note.clone()));
             self.record_step(end);
+            self.report_leaks(end);
         }
         verdict.map(|_| ())
     }
@@ -507,7 +508,30 @@ impl Interpreter {
         }
         let main = self.fns.get("main").cloned().ok_or_else(|| InterpError::CompileError("no `fn main` found".into()))?;
         let line = self.line_of(&main.sig);
-        self.call_fn(main, None, Vec::new(), line).map(|_| ()).map_err(flow_to_err)
+        self.call_fn(main, None, Vec::new(), line).map(|_| ()).map_err(flow_to_err)?;
+        self.report_leaks(line);
+        Ok(())
+    }
+
+    /// `Rc` allocations still alive after everything was dropped: a
+    /// reference cycle keeping itself alive. Rust allows it (leaks are
+    /// memory-safe) and prints nothing, so say it here.
+    fn report_leaks(&mut self, line: usize) {
+        let leaked: Vec<(HeapId, usize)> = (0..self.heap.len())
+            .filter_map(|id| match self.heap.get(id) {
+                Ok(HeapObject::Rc { value: Some(_), strong, .. }) => Some((id, *strong)),
+                _ => None,
+            })
+            .collect();
+        if leaked.is_empty() {
+            return;
+        }
+        let list: Vec<String> = leaked.iter().map(|(id, n)| format!("#{id} (strong {n})")).collect();
+        self.pending.push(Event::Note(format!(
+            "leaked: {} never freed — nothing can reach them, but their strong counts never hit 0: an Rc cycle keeps itself alive. Make one direction a Weak.",
+            list.join(", ")
+        )));
+        self.record_step(line);
     }
 
     fn record_error(&mut self, e: &InterpError) {
@@ -647,6 +671,9 @@ impl Interpreter {
                 self.consts.insert(name, v);
             }
             Item::Use(u) => self.register_use(&u.tree, Vec::new()),
+            // `type Link<T> = Option<Rc<..>>;`: values carry no static
+            // types here, so an alias changes nothing at runtime.
+            Item::Type(_) => {}
             Item::Mod(m) => {
                 let Some((_, items)) = &m.content else {
                     return Err(self.unsupported(format!(
@@ -990,6 +1017,45 @@ impl Interpreter {
                     self.release(place, *kind);
                 }
             Value::Str(id) => self.free(*id),
+            Value::Rc(id) => {
+                let Ok(HeapObject::Rc { value, strong, weak }) = self.heap.get_mut(*id) else { return Ok(()) };
+                *strong -= 1;
+                let (n, w) = (*strong, *weak);
+                if n > 0 {
+                    self.pending.push(Event::Note(format!("an Rc to #{id} dropped: strong count → {n} (still alive)")));
+                    return Ok(());
+                }
+                let inner = value.take();
+                self.pending.push(Event::Note(format!("last Rc to #{id} dropped: strong count 0 → its value is dropped")));
+                if let Some(inner) = inner {
+                    self.drop_value(&inner)?;
+                }
+                if w == 0 {
+                    self.free(*id);
+                } else {
+                    self.pending.push(Event::Note(format!("#{id} stays allocated until its {w} Weak(s) are gone")));
+                }
+            }
+            Value::Weak(Some(id)) => {
+                if let Ok(HeapObject::Rc { value, weak, .. }) = self.heap.get_mut(*id) {
+                    *weak -= 1;
+                    if *weak == 0 && value.is_none() {
+                        self.free(*id);
+                    }
+                }
+            }
+            Value::RefCell { value, .. } => {
+                path.push(Proj::Cell);
+                self.drop_value_except(value, moved, path)?;
+                path.pop();
+            }
+            Value::Guard { cell, mutable, borrow } => {
+                // The runtime borrow is handed back to the RefCell.
+                if let Ok(Value::RefCell { state, .. }) = resolve_mut(&mut self.stack, &mut self.heap, cell) {
+                    *state = if *mutable { 0 } else { *state - 1 };
+                }
+                self.drop_value(borrow)?;
+            }
             Value::Closure { captures, .. } => {
                 for (n, x) in captures {
                     path.push(Proj::Field(n.clone()));
@@ -1378,6 +1444,8 @@ impl Interpreter {
                         p.place.path.push(Proj::Deref);
                         Ok(Some(p))
                     }
+                    Got::Val(Value::Rc(_)) => Ok(Some(rc_inner(inner))),
+                    Got::Val(Value::Guard { cell, mutable, .. }) => Ok(Some(guard_target(cell, mutable))),
                     // `*s` on a `&str` names the `str` itself: fine to compare or
                     // re-borrow (`*a == *b`, `&*s`); binding it by value is
                     // rejected in `exec_local`.
@@ -1400,7 +1468,13 @@ impl Interpreter {
 
     /// Follows references (and boxes) until reaching a non-pointer value —
     /// what `.` does implicitly for field access and method calls.
-    fn auto_deref(&mut self, mut p: PlaceRef) -> R<PlaceRef> {
+    fn auto_deref(&mut self, p: PlaceRef) -> R<PlaceRef> {
+        self.auto_deref_to(p, false)
+    }
+
+    /// `auto_deref`, optionally stopping at an `Rc` (a method call checks
+    /// `Rc`'s own methods, like `clone`, before looking inside it).
+    fn auto_deref_to(&mut self, mut p: PlaceRef, stop_at_rc: bool) -> R<PlaceRef> {
         loop {
             match self.got(&p.place)? {
                 Got::Val(Value::Ref(target, kind)) => {
@@ -1410,6 +1484,8 @@ impl Interpreter {
                     p = PlaceRef { place: target, via: Some(combine(p.via, kind)) };
                 }
                 Got::Val(Value::Box(_)) => p.place.path.push(Proj::Deref),
+                Got::Val(Value::Rc(_)) if !stop_at_rc => p = rc_inner(p),
+                Got::Val(Value::Guard { cell, mutable, .. }) => p = guard_target(cell, mutable),
                 _ => return Ok(p),
             }
         }
@@ -1990,7 +2066,7 @@ impl Interpreter {
             }
             [ty, c] => {
                 let full = format!("{ty}::{c}");
-                if self.fns.contains_key(&full) || matches!(full.as_str(), "String::from" | "Box::new") {
+                if self.fns.contains_key(&full) || matches!(full.as_str(), "String::from" | "Box::new" | "Rc::new" | "RefCell::new") {
                     return Ok(Value::FnItem(full));
                 }
                 if let Some(def) = self.enums.get(ty) {
@@ -2382,7 +2458,7 @@ impl Interpreter {
         let (cap, min) = match self.heap.get_mut(id)? {
             HeapObject::Vec { cap, .. } => (cap, if self.byte_vecs.contains(&id) { 8 } else { 4 }),
             HeapObject::Str { cap, .. } => (cap, 8),
-            HeapObject::Box(_) | HeapObject::Map { .. } => return Ok(()),
+            HeapObject::Box(_) | HeapObject::Map { .. } | HeapObject::Rc { .. } => return Ok(()),
         };
         if needed <= *cap {
             return Ok(());
@@ -2414,6 +2490,21 @@ impl Interpreter {
     /// allocation, sized exactly to the contents (capacity == len).
     fn deep_clone(&mut self, v: &Value) -> R<Value> {
         Ok(match v {
+            Value::Rc(id) => {
+                let Ok(HeapObject::Rc { strong, .. }) = self.heap.get_mut(*id) else { return Err(MemoryError::UseOfFreedHeapObject(*id).into()) };
+                *strong += 1;
+                let n = *strong;
+                self.pending.push(Event::Note(format!("Rc clone: #{id} strong count → {n} (the value isn't copied, only the pointer)")));
+                Value::Rc(*id)
+            }
+            Value::Weak(Some(id)) => {
+                if let Ok(HeapObject::Rc { weak, .. }) = self.heap.get_mut(*id) {
+                    *weak += 1;
+                }
+                Value::Weak(Some(*id))
+            }
+            Value::RefCell { state, .. } if *state < 0 => return panic_err("RefCell already mutably borrowed"),
+            Value::RefCell { value, .. } => Value::RefCell { value: Box::new(self.deep_clone(value)?), state: 0 },
             Value::Str(id) => {
                 let s = match self.heap.get(*id)? {
                     HeapObject::Str { s, .. } => s.clone(),
@@ -2705,14 +2796,28 @@ impl Interpreter {
             let s = debug_value(&self.stack, &self.heap, v, spec.alt);
             return Ok(pad(s, spec, false));
         }
-        let target = self.deref_val(v.clone())?;
-        let target = match target {
-            Value::Box(id) => match self.heap.get(id)? {
-                HeapObject::Box(inner) => self.deref_val(inner.clone())?,
-                _ => target,
-            },
-            t => t,
-        };
+        // `{}` on a `Box`/`Rc`/`Ref`/`RefMut` formats the value inside.
+        let mut target = self.deref_val(v.clone())?;
+        loop {
+            target = match &target {
+                Value::Box(id) => match self.heap.get(*id)? {
+                    HeapObject::Box(inner) => self.deref_val(inner.clone())?,
+                    _ => break,
+                },
+                Value::Rc(id) => match self.heap.get(*id)? {
+                    HeapObject::Rc { value: Some(inner), .. } => self.deref_val(inner.clone())?,
+                    _ => break,
+                },
+                Value::Guard { cell, mutable, .. } => {
+                    let p = guard_target(cell.clone(), *mutable);
+                    match self.got(&p.place)? {
+                        Got::Val(inner) => self.deref_val(inner)?,
+                        _ => break,
+                    }
+                }
+                _ => break,
+            };
+        }
         let numeric = matches!(target, Value::Int(_) | Value::Float(_));
         let s = match (&target, spec.ty.as_str()) {
             (Value::Int(i), "x") => if spec.alt { format!("{i:#x}") } else { format!("{i:x}") },
@@ -2916,6 +3021,76 @@ impl Interpreter {
                 let id = self.heap.alloc(HeapObject::Box(v));
                 self.pending.push(Event::HeapAlloc { id, what: format!("Box holding {desc}") });
                 return Ok(Value::Box(id));
+            }
+            "Rc::new" => {
+                let v = args.into_iter().next().unwrap_or(Value::Unit);
+                let desc = debug_value_short(&self.stack, &self.heap, &v);
+                let id = self.heap.alloc(HeapObject::Rc { value: Some(v), strong: 1, weak: 0 });
+                self.pending.push(Event::HeapAlloc { id, what: format!("Rc holding {desc} — strong 1, weak 0") });
+                return Ok(Value::Rc(id));
+            }
+            "RefCell::new" => {
+                let v = args.into_iter().next().unwrap_or(Value::Unit);
+                return Ok(Value::RefCell { value: Box::new(v), state: 0 });
+            }
+            "Weak::new" => return Ok(Value::Weak(None)),
+            "Rc::clone" | "Rc::downgrade" | "Rc::strong_count" | "Rc::weak_count" => {
+                let arg = args.first().cloned().unwrap_or(Value::Unit);
+                let Value::Rc(id) = self.deref_val(arg.clone())? else {
+                    return compile_err(format!("`{path}` expects `&Rc<T>` (E0308)"));
+                };
+                self.drop_value(&arg)?;
+                let Ok(HeapObject::Rc { strong, weak, .. }) = self.heap.get_mut(id) else { return Err(MemoryError::UseOfFreedHeapObject(id).into()) };
+                return Ok(match path.as_str() {
+                    "Rc::clone" => {
+                        *strong += 1;
+                        let n = *strong;
+                        self.pending.push(Event::Note(format!("Rc::clone: #{id} strong count → {n} (the value isn't copied, only the pointer)")));
+                        Value::Rc(id)
+                    }
+                    "Rc::downgrade" => {
+                        *weak += 1;
+                        let n = *weak;
+                        self.pending.push(Event::Note(format!("Rc::downgrade: #{id} weak count → {n} (a Weak doesn't keep the value alive)")));
+                        Value::Weak(Some(id))
+                    }
+                    "Rc::strong_count" => Value::Int(*strong as i128),
+                    _ => Value::Int(*weak as i128),
+                });
+            }
+            // The last owner may take the value back out: `Ok(value)` when
+            // the strong count is 1, else `Err(rc)` (nothing changes).
+            "Rc::try_unwrap" | "Rc::into_inner" => {
+                let rc = args.into_iter().next().unwrap_or(Value::Unit);
+                let Value::Rc(id) = rc else { return compile_err(format!("`{path}` expects an `Rc<T>` (E0308)")) };
+                let Ok(HeapObject::Rc { value, strong, weak }) = self.heap.get_mut(id) else { return Err(MemoryError::UseOfFreedHeapObject(id).into()) };
+                if *strong != 1 {
+                    let n = *strong;
+                    self.pending.push(Event::Note(format!("{path}: #{id} has strong count {n}, not 1 → the Rc is handed back")));
+                    if path == "Rc::into_inner" {
+                        self.drop_value(&Value::Rc(id))?;
+                        return Ok(option_none());
+                    }
+                    return Ok(result_err(Value::Rc(id)));
+                }
+                *strong = 0;
+                let (v, w) = (value.take().unwrap_or(Value::Unit), *weak);
+                self.pending.push(Event::Note(format!("{path}: the last Rc to #{id} → its value moves out")));
+                if w == 0 {
+                    self.free(id);
+                }
+                return Ok(if path == "Rc::into_inner" { option_some(v) } else { result_ok_with(v) });
+            }
+            "Rc::ptr_eq" => {
+                let mut ids = Vec::new();
+                for a in &args {
+                    match self.deref_val(a.clone())? {
+                        Value::Rc(id) => ids.push(id),
+                        _ => return compile_err("`Rc::ptr_eq` expects two `&Rc<T>` (E0308)"),
+                    }
+                    self.drop_value(a)?;
+                }
+                return Ok(Value::Bool(ids.len() == 2 && ids[0] == ids[1]));
             }
             // `mem::take` / `replace` / `swap`: move a value out from behind a
             // `&mut`, leaving a valid one in its place. Nothing is copied:
@@ -3163,7 +3338,14 @@ impl Interpreter {
         let line = self.line_of(m);
         let method = m.method.to_string();
         let recv = self.place_or_temp(&m.receiver)?;
-        let recv = self.auto_deref(recv)?;
+        let recv = self.auto_deref_to(recv, true)?;
+        // `rc.clone()` clones the pointer (strong count + 1), not the value;
+        // any other method looks inside the `Rc`.
+        let recv = match self.got(&recv.place)? {
+            Got::Val(v @ Value::Rc(_)) if method == "clone" && m.args.is_empty() => return self.deep_clone(&v),
+            Got::Val(Value::Rc(_)) => self.auto_deref(rc_inner(recv))?,
+            _ => recv,
+        };
         let got = self.got(&recv.place)?;
         if let Got::Val(Value::Struct { ty, .. } | Value::Enum { ty, .. }) = &got
             && let Some((def, tr)) = self.find_method(ty, &method)
@@ -3351,7 +3533,7 @@ impl Interpreter {
                 push_proj(&mut p.place, Proj::Range(0, len));
                 self.borrow_place(p, false)
             }
-            (_, "borrow") if args.is_empty() => self.borrow_place(recv, false),
+            (_, "borrow") if args.is_empty() && !matches!(got, Got::Val(Value::RefCell { .. })) => self.borrow_place(recv, false),
             // `s.parse::<T>()`: the target type comes from the turbofish or
             // a `let x: T` annotation; Rust's own parser decides the result.
             (Got::Val(Value::Str(_) | Value::StaticStr(_)) | Got::Str(_), "parse") => {
@@ -3549,6 +3731,39 @@ impl Interpreter {
                     "is_ok" => variant == "Ok",
                     _ => variant == "Err",
                 }))
+            }
+            // `cell.borrow()` / `borrow_mut()`: the borrow rules checked at
+            // runtime. Breaking them is a panic, not a compile error.
+            (Got::Val(Value::RefCell { .. }), "borrow" | "borrow_mut") => {
+                let mutable = method == "borrow_mut";
+                let Ok(Value::RefCell { state, .. }) = resolve_mut(&mut self.stack, &mut self.heap, &recv.place) else { unreachable!() };
+                match (mutable, *state) {
+                    (true, 0) => *state = -1,
+                    (true, _) => return panic_err("RefCell already borrowed (borrow_mut() while another Ref/RefMut is alive)"),
+                    (false, n) if n < 0 => return panic_err("RefCell already mutably borrowed (borrow() while a RefMut is alive)"),
+                    (false, n) => *state = n + 1,
+                }
+                let st = if mutable { "mutably borrowed".to_string() } else { format!("borrowed ×{}", if let Ok(Value::RefCell { state, .. }) = resolve_mut(&mut self.stack, &mut self.heap, &recv.place) { *state } else { 1 }) };
+                self.pending.push(Event::Note(format!("`{name}` {method}() at runtime → RefCell now {st}")));
+                let borrow = self.borrow_place(recv.clone(), false)?;
+                Ok(Value::Guard { cell: recv.place.clone(), mutable, borrow: Box::new(borrow) })
+            }
+            (Got::Val(Value::RefCell { .. }), "into_inner") => match self.read_place(&recv)? {
+                Value::RefCell { value, .. } => Ok(*value),
+                _ => unreachable!(),
+            },
+            (Got::Val(Value::Weak(w)), "upgrade") => {
+                let w = *w;
+                if let Some(id) = w
+                    && let Ok(HeapObject::Rc { value: Some(_), strong, .. }) = self.heap.get_mut(id)
+                {
+                    *strong += 1;
+                    let n = *strong;
+                    self.pending.push(Event::Note(format!("upgrade: #{id} is still alive → Some(Rc), strong count → {n}")));
+                    return Ok(option_some(Value::Rc(id)));
+                }
+                self.pending.push(Event::Note("upgrade: the value is gone (strong count 0) → None".into()));
+                Ok(option_none())
             }
             // `opt.as_ref()` / `as_mut()`: `&Option<T>` → `Option<&T>`, a
             // reference into the payload; `as_deref()` also looks through a
@@ -4716,6 +4931,20 @@ pub fn defines_main(source: &str) -> bool {
         // to be one (so its parse error gets reported as-is).
         Err(_) => source.lines().any(|l| l.trim_start().starts_with("fn main(")),
     }
+}
+
+/// Inside an `Rc`: shared access only (`Rc` never hands out `&mut`).
+fn rc_inner(mut p: PlaceRef) -> PlaceRef {
+    p.place.path.push(Proj::Deref);
+    p.via = Some(RefKind::Shared);
+    p
+}
+
+/// Through a `Ref`/`RefMut` guard to the value in its `RefCell`.
+fn guard_target(mut cell: Place, mutable: bool) -> PlaceRef {
+    cell.path.push(Proj::Cell);
+    cell.reborrow = true;
+    PlaceRef { place: cell, via: Some(if mutable { RefKind::Mutable } else { RefKind::Shared }) }
 }
 
 fn combine(via: Option<RefKind>, kind: RefKind) -> RefKind {

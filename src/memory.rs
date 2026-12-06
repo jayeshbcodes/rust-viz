@@ -191,6 +191,10 @@ pub enum HeapObject {
     /// allocated yet); it holds up to `capacity()` entries before it must
     /// grow — hashbrown's 7/8 load factor (verified against rustc).
     Map { entries: Vec<(Value, Value)>, buckets: usize },
+    /// An `Rc`'s shared allocation: the value plus its strong and weak
+    /// counts. At strong 0 the value is dropped (`value` becomes `None`);
+    /// the allocation itself stays until the weak count is 0 too.
+    Rc { value: Option<Value>, strong: usize, weak: usize },
 }
 
 impl HeapObject {
@@ -198,7 +202,7 @@ impl HeapObject {
     pub fn is_allocated(&self) -> bool {
         match self {
             HeapObject::Vec { cap, .. } | HeapObject::Str { cap, .. } => *cap > 0,
-            HeapObject::Box(_) => true,
+            HeapObject::Box(_) | HeapObject::Rc { .. } => true,
             HeapObject::Map { buckets, .. } => *buckets > 0,
         }
     }
@@ -338,6 +342,8 @@ pub fn describe_heap_object(obj: &HeapObject) -> String {
         HeapObject::Str { s, cap } => format!("String buffer {s:?}  len {} cap {cap}", s.len()),
         HeapObject::Vec { items, cap } => format!("Vec buffer, {} item(s), cap {cap}", items.len()),
         HeapObject::Box(_) => "Box allocation".to_string(),
+        HeapObject::Rc { value: Some(_), strong, weak } => format!("Rc allocation  strong {strong}, weak {weak}"),
+        HeapObject::Rc { value: None, weak, .. } => format!("Rc allocation  strong 0 (value dropped), weak {weak}"),
         HeapObject::Map { entries, buckets } => {
             format!("HashMap table, {} entr{}, {buckets} buckets (capacity {})", entries.len(), if entries.len() == 1 { "y" } else { "ies" }, map_capacity(*buckets))
         }
@@ -484,6 +490,11 @@ pub fn resolve<'a>(stack: &'a Stack, heap: &'a Heap, place: &Place) -> Result<Re
                 HeapObject::Box(v) => v,
                 _ => return Err(MemoryError::Dangling(place.describe())),
             },
+            (Proj::Deref, Value::Rc(id)) => match heap.get(*id)? {
+                HeapObject::Rc { value: Some(v), .. } => v,
+                _ => return Err(MemoryError::Dangling(place.describe())),
+            },
+            (Proj::Cell, Value::RefCell { value, .. }) => value,
             (Proj::MapKey(i) | Proj::MapVal(i), Value::Map(id)) => match heap.get(*id)? {
                 HeapObject::Map { entries, .. } => {
                     let e = entries.get(*i).ok_or_else(|| MemoryError::Dangling(place.describe()))?;
@@ -527,7 +538,7 @@ pub fn resolve_mut<'a>(stack: &'a mut Stack, heap: &'a mut Heap, place: &Place) 
         for (i, proj) in place.path.iter().enumerate() {
             let mut partial = place.clone();
             partial.path.truncate(i + 1);
-            if let (Proj::Index(_), Value::Vec(id)) | (Proj::Deref, Value::Box(id)) | (Proj::MapVal(_), Value::Map(id)) = (proj, cur) {
+            if let (Proj::Index(_), Value::Vec(id)) | (Proj::Deref, Value::Box(id) | Value::Rc(id)) | (Proj::MapVal(_), Value::Map(id)) = (proj, cur) {
                 heap_root = Some((*id, i));
             }
             cur = match resolve(stack, heap, &partial)? {
@@ -545,6 +556,7 @@ pub fn resolve_mut<'a>(stack: &'a mut Stack, heap: &'a mut Heap, place: &Place) 
                     items.get_mut(*n).ok_or(MemoryError::IndexOutOfBounds { len, index: *n })?
                 }
                 (HeapObject::Box(v), Proj::Deref) => v,
+                (HeapObject::Rc { value: Some(v), .. }, Proj::Deref) => v,
                 (HeapObject::Map { entries, .. }, Proj::MapVal(n)) => &mut entries.get_mut(*n).ok_or_else(dangling)?.1,
                 _ => return Err(dangling()),
             };
@@ -561,6 +573,7 @@ pub fn resolve_mut<'a>(stack: &'a mut Stack, heap: &'a mut Heap, place: &Place) 
                 let len = items.len();
                 items.get_mut(*i).ok_or(MemoryError::IndexOutOfBounds { len, index: *i })?
             }
+            (Proj::Cell, Value::RefCell { value, .. }) => value,
             _ => return Err(dangling()),
         };
     }
@@ -594,6 +607,19 @@ pub fn display_value(stack: &Stack, heap: &Heap, v: &Value) -> String {
             Ok(Resolved::Byte(b)) => b.to_string(),
             Ok(Resolved::Slice(_) | Resolved::Bytes(_)) | Err(_) => debug_value(stack, heap, v, false),
         },
+        // `Rc<T>`, `Ref<T>` and `RefMut<T>` display as the `T` inside.
+        Value::Rc(id) => match heap.get(*id) {
+            Ok(HeapObject::Rc { value: Some(inner), .. }) => display_value(stack, heap, inner),
+            _ => "<freed>".to_string(),
+        },
+        Value::Guard { cell, .. } => {
+            let mut p = cell.clone();
+            p.path.push(Proj::Cell);
+            match resolve(stack, heap, &p) {
+                Ok(Resolved::Val(inner)) => display_value(stack, heap, inner),
+                _ => "<dangling>".to_string(),
+            }
+        }
         // No `Display` in real Rust for these; the interpreter rejects
         // `{}` on them, so this is only reached from the TUI.
         _ => debug_value(stack, heap, v, false),
@@ -660,6 +686,23 @@ impl fmt::Debug for DebugView<'_> {
             Value::Bool(b) => fmt::Debug::fmt(b, f),
             Value::Char(c) => fmt::Debug::fmt(c, f),
             Value::Unit => f.write_str("()"),
+            Value::Rc(id) => match self.heap.get(*id) {
+                Ok(HeapObject::Rc { value: Some(inner), .. }) => fmt::Debug::fmt(&self.with(inner), f),
+                _ => f.write_str("<freed>"),
+            },
+            Value::Weak(_) => f.write_str("(Weak)"),
+            // rustc prints `RefCell { value: <borrowed> }` while it's
+            // mutably borrowed.
+            Value::RefCell { state, .. } if *state < 0 => f.write_str("RefCell { value: <borrowed> }"),
+            Value::RefCell { value, .. } => f.debug_struct("RefCell").field("value", &self.with(value)).finish(),
+            Value::Guard { cell, .. } => {
+                let mut p = cell.clone();
+                p.path.push(Proj::Cell);
+                match resolve(self.stack, self.heap, &p) {
+                    Ok(Resolved::Val(inner)) => fmt::Debug::fmt(&self.with(inner), f),
+                    _ => f.write_str("<dangling>"),
+                }
+            }
             Value::Formatter(_) => f.write_str("Formatter"),
             Value::Hasher(_) => f.write_str("DefaultHasher"),
             // A closure is a struct of its captures: `closure { min: &min }`.
@@ -783,6 +826,26 @@ pub fn describe_value(stack: &Stack, heap: &Heap, v: &Value) -> String {
             let amp = if *kind == RefKind::Mutable { "&mut " } else { "&" };
             format!("{amp}{} → {}", place.describe(), debug_value_short(stack, heap, v))
         }
+        Value::Rc(id) => match heap.get(*id) {
+            Ok(HeapObject::Rc { strong, weak, .. }) => format!("Rc → #{id} ({})  [strong {strong}, weak {weak}]", debug_value_short(stack, heap, v)),
+            _ => format!("Rc → #{id} <freed>"),
+        },
+        Value::Weak(None) => "Weak (points at nothing — Weak::new())".into(),
+        Value::Weak(Some(id)) => match heap.get(*id) {
+            Ok(HeapObject::Rc { value: Some(_), .. }) => format!("Weak → #{id} (doesn't own it; upgrade() to use it)"),
+            _ => format!("Weak → #{id} (its value is gone: upgrade() gives None)"),
+        },
+        Value::RefCell { state, .. } => {
+            let st = match *state {
+                0 => "not borrowed".to_string(),
+                -1 => "mutably borrowed (RefMut alive)".to_string(),
+                n => format!("borrowed ×{n} (Ref alive)"),
+            };
+            format!("{}  [{st}]", debug_value_short(stack, heap, v))
+        }
+        Value::Guard { mutable, .. } => {
+            format!("{} → {}  (runtime borrow, given back when dropped)", if *mutable { "RefMut" } else { "Ref" }, debug_value_short(stack, heap, v))
+        }
         Value::Array(items) => format!("{}  (all {} elements stored right here on the stack)", debug_value_short(stack, heap, v), items.len()),
         Value::Struct { .. } | Value::Enum { .. } | Value::Tuple(_) => format!("{}  (fields stored right here on the stack)", debug_value_short(stack, heap, v)),
         _ => debug_value_short(stack, heap, v),
@@ -833,6 +896,18 @@ pub fn owned_heap_ids(heap: &Heap, v: &Value, out: &mut Vec<HeapId>) {
                 owned_heap_ids(heap, x, out);
             }
         }
+        // Shared: every `Rc` co-owns the allocation. Stop at one already
+        // seen, so an `Rc` cycle doesn't loop forever.
+        Value::Rc(id) => {
+            if out.contains(id) {
+                return;
+            }
+            out.push(*id);
+            if let Ok(HeapObject::Rc { value: Some(inner), .. }) = heap.get(*id) {
+                owned_heap_ids(heap, inner, out);
+            }
+        }
+        Value::RefCell { value, .. } => owned_heap_ids(heap, value, out),
         _ => {}
     }
 }

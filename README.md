@@ -121,9 +121,13 @@ format specs, hand-written `impl Display`/`impl Debug` with `write!`, the
 growth), `DefaultHasher`/`#[derive(Hash)]` with rustc's exact hashes, and inline modules (`mod x { ... }` with `pub`, `use`,
 `crate::`/`self::`/`super::` paths, and E0603 privacy errors).
 
-It does **not** support `HashSet`/`BTreeMap`, `Rc`/`RefCell`, user-defined
-iterators (`impl Iterator`), modules in other files (`mod x;`), or external
-crates yet. Anything unsupported stops with a clear "rust-viz doesn't
+It also runs `Rc`/`Weak`/`RefCell` (strong and weak counts on the heap,
+`borrow()`/`borrow_mut()` checked at runtime with rustc's panics, and a
+leaked `Rc` cycle reported at the end), your own `impl Iterator` types
+(in `for` loops and std adapters), and your own `impl Drop`.
+
+It does **not** support `HashSet`/`BTreeMap`, modules in other files
+(`mod x;`), or external crates yet. Anything unsupported stops with a clear "rust-viz doesn't
 support X yet (line N)" message instead of guessing. Because the
 interpreter is dynamically typed, it doesn't type-check: all integers
 behave like `i64`.

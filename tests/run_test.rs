@@ -95,3 +95,32 @@ fn main() {
     let last = rust_viz::trace::render(&interp.steps);
     assert!(last.contains('…'));
 }
+
+#[test]
+fn double_borrow_mut_panics_at_runtime() {
+    let src = "use std::cell::RefCell;
+fn main() {
+    let c = RefCell::new(1);
+    let first = c.borrow_mut();
+    let second = c.borrow_mut();
+    println!(\"{first} {second}\");
+}";
+    let (_, r) = Interpreter::run_program(src);
+    assert!(matches!(&r, Err(InterpError::Panic(m)) if m.contains("RefCell already borrowed")), "{r:?}");
+}
+
+#[test]
+fn rc_cycle_is_reported_as_a_leak() {
+    let src = "use std::cell::RefCell;
+use std::rc::Rc;
+struct N { other: Option<Rc<RefCell<N>>> }
+fn main() {
+    let a = Rc::new(RefCell::new(N { other: None }));
+    let b = Rc::new(RefCell::new(N { other: Some(Rc::clone(&a)) }));
+    a.borrow_mut().other = Some(Rc::clone(&b));
+}";
+    let (interp, r) = Interpreter::run_program(src);
+    r.unwrap();
+    let trace = rust_viz::trace::render(&interp.steps);
+    assert!(trace.contains("leaked: #0 (strong 1), #1 (strong 1)"), "{trace}");
+}

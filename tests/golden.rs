@@ -221,3 +221,18 @@ fn linked_list_sample_matches_rustc() {
 fn drop_order_sample_matches_rustc() {
     assert_matches_rustc("samples/drop_order.rs", "drop_order");
 }
+
+#[test]
+fn rc_basics_sample_matches_rustc() {
+    assert_matches_rustc("samples/rc_basics.rs", "rc_basics");
+}
+
+#[test]
+fn rc_refcell_sample_matches_rustc() {
+    assert_matches_rustc("samples/rc_refcell.rs", "rc_refcell");
+}
+
+#[test]
+fn refcell_guards_sample_matches_rustc() {
+    assert_matches_rustc("samples/refcell_guards.rs", "refcell_guards");
+}
