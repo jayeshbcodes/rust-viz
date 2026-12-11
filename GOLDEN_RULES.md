@@ -1084,3 +1084,35 @@ so a match never changes the original. This is why `pop` matches the
 *owned* value from `take()` (it wants the parts) while `peek` matches
 `as_ref()` (it only looks); see rule 33.
 
+
+### 35. Walk parallel lists with `zip`, not a shared index; `collect` turns the pairs into a `HashMap`
+
+`a.iter().zip(b.iter())` yields `(&a[i], &b[i])` pairs, so the loop body never
+indexes and can't go out of bounds: `zip` stops at the shorter side. Two
+"columns" of one table (ids and prices) become a lookup with
+`into_iter().zip(..).collect()`; `into_iter` moves the elements in, and the
+`HashMap` type comes from the annotation.
+
+```rust ok
+use std::collections::HashMap;
+
+fn main() {
+    let products = vec![5, 2];
+    let prices = vec![10, 20];
+    let amount = vec![3, 1, 99]; // one extra: zip stops at the shorter side
+
+    for (id, qty) in products.iter().zip(amount.iter()) {
+        println!("{id} x{qty}"); // id, qty: &i32
+    }
+
+    let catalog: HashMap<i32, i32> = products.into_iter().zip(prices).collect();
+    println!("{} {}", catalog[&5], catalog[&2]);
+}
+```
+
+`zip(prices)` takes the `Vec` itself (anything `IntoIterator`), so `prices`
+is moved, like `products` by `into_iter()`. *Java* has no `zip`: you'd write
+`for (int i = 0; i < a.length; i++)` and index both arrays, and a length
+mismatch is an `ArrayIndexOutOfBoundsException` at runtime. Watch for it in
+real code: `zip` silently drops the extras, so assert the lengths first if
+they must match.
