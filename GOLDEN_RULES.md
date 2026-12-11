@@ -1116,3 +1116,28 @@ is moved, like `products` by `into_iter()`. *Java* has no `zip`: you'd write
 mismatch is an `ArrayIndexOutOfBoundsException` at runtime. Watch for it in
 real code: `zip` silently drops the extras, so assert the lengths first if
 they must match.
+
+### 36. Before you multiply integers, check the worst case against the type's max; widen first
+
+Overflow isn't silent in Rust: a debug build panics with `attempt to
+multiply with overflow`, and a release build wraps (two's complement, like
+*Java*'s `int`, which always wraps silently). So bound the worst case from
+the constraints, and if it can pass `i32::MAX` (about 2.1×10⁹), cast to
+`i64` *before* the multiplication: `(a * b) as i64` is too late.
+
+```rust ok
+fn main() {
+    let sum: i32 = 200_000_000; // 200 items x qty 1000 x price 1000: fits in i32
+    let pay: i32 = 100;         // percent of the bill to pay
+    let cents = sum as i64 * pay as i64; // widen first: 2e10 > i32::MAX
+    println!("{cents} > {}", i32::MAX);
+    println!("{}", cents as f64 / 100.0); // money stays integer until the end
+}
+```
+
+When overflow is a real possibility at runtime, ask instead of guessing:
+`a.checked_mul(b)` returns `None` on overflow (`wrapping_mul` and
+`saturating_mul` pick the other behaviours explicitly). rustc even rejects
+`200_000_000_i32 * 100` outright when both sides are constants ("this
+arithmetic operation will overflow"). rust-viz runs every integer as 64-bit,
+so it only shows the widened value, never the `i32` panic.
