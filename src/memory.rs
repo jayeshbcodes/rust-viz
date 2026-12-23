@@ -43,7 +43,7 @@ impl fmt::Display for MemoryError {
             MemoryError::UseOfFreedHeapObject(id) => write!(f, "heap object #{id} was already freed"),
             MemoryError::UseWhileMutablyBorrowed(n) => write!(f, "cannot use `{n}` because it is mutably borrowed (E0503)"),
             MemoryError::AssignWhileBorrowed(n) => write!(f, "cannot assign to/mutate `{n}` because it is borrowed (E0506)"),
-            MemoryError::Dangling(n) => write!(f, "reference to `{n}`, which no longer exists (dangling)"),
+            MemoryError::Dangling(n) => write!(f, "`{n}` does not live long enough: a reference to it is used after it was dropped (dangling) (E0597)"),
             MemoryError::IndexOutOfBounds { len, index } => write!(f, "index out of bounds: the len is {len} but the index is {index}"),
         }
     }

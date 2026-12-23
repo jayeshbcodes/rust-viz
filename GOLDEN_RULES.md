@@ -1189,3 +1189,40 @@ fn main() {
 *Java* never has this choice: a loop variable is always a reference copy
 (for objects) or a value copy (for primitives). In Rust, `&x` in a pattern
 asks for the value, so the item's type decides whether that's possible.
+
+### 38. Strings you build inside a loop must be moved into the collection that outlives it: `Vec<String>`, not `Vec<&str>`
+
+A `String` declared in a loop body is dropped at that iteration's `}`, and
+its heap buffer is freed. Pushing `&shifted` into a `Vec` declared outside
+the loop would leave the `Vec` pointing at freed memory, so rustc refuses
+(E0597). Pushing `shifted` itself *moves* it: the `Vec` owns the buffer,
+and nothing is freed at the `}`.
+
+```rust ok
+fn main() {
+    let s = String::from("bcd cde");
+    let mut res: Vec<String> = Vec::new();
+    for word in s.split(' ') {
+        let shifted: String = word.bytes().map(|b| (b - 1) as char).collect();
+        res.push(shifted); // moved in: res owns the buffer now
+    }
+    println!("{}", res.join(" "));
+}
+```
+
+```rust E0597
+fn main() {
+    let s = String::from("bcd cde");
+    let mut res: Vec<&str> = Vec::new();
+    for word in s.split(' ') {
+        let shifted: String = word.bytes().map(|b| (b - 1) as char).collect();
+        res.push(&shifted); // shifted is freed at this iteration's }
+    }
+    println!("{}", res.join(" "));
+}
+```
+
+`Vec<&str>` is fine when the slices point into something that lives
+longer: `word` itself borrows from `s`, so `res.push(word)` would compile.
+*Java*'s `res.add(shifted)` stores a reference and the GC keeps the object
+alive as long as `res` does; Rust has no GC, so the owner has to be `res`.
