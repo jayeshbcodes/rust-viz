@@ -1141,3 +1141,51 @@ When overflow is a real possibility at runtime, ask instead of guessing:
 `200_000_000_i32 * 100` outright when both sides are constants ("this
 arithmetic operation will overflow"). rust-viz runs every integer as 64-bit,
 so it only shows the widened value, never the `i32` panic.
+
+### 37. A `&x` pattern copies the value out from behind the reference, so it only works for `Copy` items
+
+In a pattern, `&` takes a reference apart: `for &x in &nums` binds `x` to
+the *value*, not the `&i32`. That's a copy out of borrowed memory, so it
+compiles only when the item is `Copy` (and `Sized`). For anything else,
+bind the reference itself: `for x in ...`.
+
+```rust ok
+fn main() {
+    let nums = vec![3, 1, 4];
+    for &x in &nums[1..] {
+        println!("{}", x + 1); // x: i32, copied out
+    }
+    let s = String::from("hello big world");
+    for st in s.split(' ') {
+        println!("{st}"); // st: &str, no & in the pattern
+    }
+}
+```
+
+`split` already yields `&str`, so `&st` would bind `st: str`, a value with
+no size known at compile time (rule 21):
+
+```rust E0277
+fn main() {
+    let s = String::from("hello big world");
+    for &st in s.split(' ') {
+        println!("{st}");
+    }
+}
+```
+
+And `&s` over a `Vec<String>` would move each `String` out of the
+borrowed `Vec`:
+
+```rust E0507
+fn main() {
+    let v = vec![String::from("a")];
+    for &s in &v {
+        println!("{s}");
+    }
+}
+```
+
+*Java* never has this choice: a loop variable is always a reference copy
+(for objects) or a value copy (for primitives). In Rust, `&x` in a pattern
+asks for the value, so the item's type decides whether that's possible.
